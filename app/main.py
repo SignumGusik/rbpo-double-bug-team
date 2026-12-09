@@ -2,7 +2,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Annotated
 
-from fastapi import FastAPI, HTTPException, Query, Request, status
+from fastapi import FastAPI, HTTPException, Path, Query, Request, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -26,6 +26,10 @@ from app.schemas import (
 )
 from app.security import create_access_token, hash_password, verify_password
 
+
+# EK3, F-02: идентификатор объекта ограничен диапазоном SQLite INTEGER. Без ограничения
+# /events/9223372036854775808 вызывал OverflowError в драйвере SQLite и ответ 500 вместо 422/404.
+ObjectId = Annotated[int, Path(ge=1, le=2**63 - 1)]
 
 DEMO_USERS = [
     ("organizer1@campus.local", "Organizer One", Role.ORGANIZER),
@@ -111,7 +115,7 @@ def list_events(
 
 
 @app.get("/events/{event_id}", response_model=EventPublic, tags=["events"])
-def read_event(event_id: int, user: OptionalUser, db: DbSession) -> EventPublic:
+def read_event(event_id: ObjectId, user: OptionalUser, db: DbSession) -> EventPublic:
     return services.to_public(services.get_visible_event(db, event_id, user))
 
 
@@ -132,18 +136,18 @@ def my_events(user: CurrentUser, db: DbSession) -> list[EventOrganizerRead]:
 
 @app.patch("/events/{event_id}", response_model=EventOrganizerRead, tags=["organizer"])
 def update_event(
-    event_id: int, payload: EventUpdate, user: CurrentUser, db: DbSession
+    event_id: ObjectId, payload: EventUpdate, user: CurrentUser, db: DbSession
 ) -> EventOrganizerRead:
     return services.to_organizer(services.update_event(db, user, event_id, payload))
 
 
 @app.post("/events/{event_id}/publish", response_model=EventOrganizerRead, tags=["organizer"])
-def publish_event(event_id: int, user: CurrentUser, db: DbSession) -> EventOrganizerRead:
+def publish_event(event_id: ObjectId, user: CurrentUser, db: DbSession) -> EventOrganizerRead:
     return services.to_organizer(services.publish_event(db, user, event_id))
 
 
 @app.post("/events/{event_id}/cancel", response_model=EventOrganizerRead, tags=["organizer"])
-def cancel_event(event_id: int, user: CurrentUser, db: DbSession) -> EventOrganizerRead:
+def cancel_event(event_id: ObjectId, user: CurrentUser, db: DbSession) -> EventOrganizerRead:
     return services.to_organizer(services.cancel_event(db, user, event_id))
 
 
@@ -152,12 +156,12 @@ def cancel_event(event_id: int, user: CurrentUser, db: DbSession) -> EventOrgani
     response_model=list[ParticipantRead],
     tags=["organizer"],
 )
-def list_participants(event_id: int, user: CurrentUser, db: DbSession) -> list[ParticipantRead]:
+def list_participants(event_id: ObjectId, user: CurrentUser, db: DbSession) -> list[ParticipantRead]:
     return services.list_participants(db, user, event_id)
 
 
 @app.get("/events/{event_id}/audit", response_model=list[AuditRead], tags=["organizer"])
-def list_audit(event_id: int, user: CurrentUser, db: DbSession) -> list[AuditRead]:
+def list_audit(event_id: ObjectId, user: CurrentUser, db: DbSession) -> list[AuditRead]:
     return [AuditRead.model_validate(entry) for entry in services.list_audit(db, user, event_id)]
 
 
@@ -167,7 +171,7 @@ def list_audit(event_id: int, user: CurrentUser, db: DbSession) -> list[AuditRea
     status_code=status.HTTP_201_CREATED,
     tags=["participant"],
 )
-def register(event_id: int, user: CurrentUser, db: DbSession) -> RegistrationRead:
+def register(event_id: ObjectId, user: CurrentUser, db: DbSession) -> RegistrationRead:
     return services.to_registration(services.register(db, user, event_id))
 
 
@@ -181,5 +185,5 @@ def my_registrations(user: CurrentUser, db: DbSession) -> list[RegistrationRead]
     response_model=RegistrationRead,
     tags=["participant"],
 )
-def cancel_registration(registration_id: int, user: CurrentUser, db: DbSession) -> RegistrationRead:
+def cancel_registration(registration_id: ObjectId, user: CurrentUser, db: DbSession) -> RegistrationRead:
     return services.to_registration(services.cancel_registration(db, user, registration_id))
