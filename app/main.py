@@ -2,7 +2,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Annotated
 
-from fastapi import FastAPI, HTTPException, Query, status
+from fastapi import FastAPI, HTTPException, Query, Request, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -62,6 +62,25 @@ app = FastAPI(
     description="Event registration with limited capacity — minimal runnable foundation",
     lifespan=lifespan,
 )
+
+# EK3, F-01: заголовки безопасности для всех ответов API (ответы с токеном и персональными данными не кешируются).
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "no-store",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+}
+API_CSP = "default-src 'none'; frame-ancestors 'none'"
+DOCS_PATHS = ("/docs", "/redoc")  # Swagger UI загружает скрипты, строгий CSP сломал бы страницу
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.update(SECURITY_HEADERS)
+    if not request.url.path.startswith(DOCS_PATHS):
+        response.headers["Content-Security-Policy"] = API_CSP
+    return response
 
 
 @app.get("/health", response_model=HealthResponse, tags=["system"])
