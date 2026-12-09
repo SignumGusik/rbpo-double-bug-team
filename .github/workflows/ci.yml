@@ -1,0 +1,100 @@
+name: Campus Events CI
+
+"on":
+  push:
+    branches: [main, ek3-prep]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify:
+    name: Tests and Docker
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      IMAGE: campus-events:candidate
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          mkdir -p evidence-out
+          git rev-parse HEAD > evidence-out/checked-commit.txt
+          python -m pip install ".[dev]"
+          python -m pip freeze > evidence-out/ci-python-freeze.txt
+
+      - name: Run pytest
+        run: |
+          python -m pytest --junitxml=evidence-out/junit.xml \
+            --cov-report=xml:evidence-out/coverage.xml | tee evidence-out/pytest.txt
+
+      - name: Build Docker image
+        run: |
+          docker pull python:3.12-slim
+          docker build --tag "$IMAGE" .
+          {
+            printf 'commit=%s\n' "$(git rev-parse HEAD)"
+            printf 'image_id=%s\n' "$(docker image inspect --format '{{.Id}}' "$IMAGE")"
+            printf 'base_image=%s\n' "$(docker image inspect --format '{{index .RepoDigests 0}}' python:3.12-slim)"
+          } | tee evidence-out/candidate.txt
+
+      - name: Start container and check /health
+        run: |
+          container=campus-events-ci
+          cleanup() {
+            docker logs "$container" > evidence-out/container.log 2>&1 || true
+            docker rm -f "$container" > /dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          export JWT_SECRET="$(openssl rand -hex 32)"
+          export SEED_PASSWORD="$(openssl rand -hex 12)"
+          docker run --detach --name "$container" --publish 127.0.0.1:8000:8000 \
+            --read-only --tmpfs /data:uid=10001,mode=0700 --cap-drop ALL \
+            --security-opt no-new-privileges -e JWT_SECRET -e SEED_PASSWORD "$IMAGE"
+          health=
+          for _ in {1..45}; do
+            health="$(docker inspect --format '{{.State.Status}}/{{.State.Health.Status}}' "$container")"
+            case "$health" in
+              running/healthy) break ;;
+              running/starting) sleep 1 ;;
+              *) break ;;
+            esac
+          done
+          printf 'Container state: %s\n' "$health" | tee evidence-out/container-state.txt
+          test "$health" = running/healthy
+          curl --max-time 5 \
+            --fail --silent --show-error --dump-header evidence-out/health-headers.txt \
+            --output evidence-out/health.json --write-out '%{http_code}\n' \
+            http://127.0.0.1:8000/health > evidence-out/health-status.txt
+          test "$(cat evidence-out/health-status.txt)" = 200
+          python -c 'import json; from pathlib import Path; assert json.loads(Path("evidence-out/health.json").read_text()) == {"status": "ok"}'
+          docker exec "$container" id | tee evidence-out/runtime-user.txt
+          test "$(docker exec "$container" id -u)" = 10001
+          printf 'HTTP 200 %s\n' "$(cat evidence-out/health.json)"
+
+      - name: Save tested image
+        run: |
+          docker save "$IMAGE" | gzip > "$RUNNER_TEMP/campus-events-candidate.tar.gz"
+          mv "$RUNNER_TEMP/campus-events-candidate.tar.gz" evidence-out/
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: campus-events-ci-${{ github.sha }}-${{ github.run_attempt }}
+          path: evidence-out/
+          retention-days: 90
+          compression-level: 0
