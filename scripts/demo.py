@@ -133,6 +133,7 @@ def main() -> None:
           sorted(codes) == [201, 201, 409] and len(plist) == 2, sorted(codes))
 
     print(f"\n== {sum(results)}/{len(results)} checks passed")
+    raise SystemExit(0 if all(results) else 1)  # EK3: ненулевой код при FAIL, чтобы CI не пропустил сбой
 
 
 if __name__ == "__main__":
