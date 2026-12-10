@@ -1,0 +1,6 @@
+# F-05: Four historical copies of the same training-only SEED_PASSWORD.
+# Each entry identifies one reviewed finding, including its commit and line.
+007088f5e3f44eee564350d39f27484b33e8d257:.env.example:generic-api-key:3
+2681baf0f32619462e0cb4a7f9f70e9ebdfcf4c9:PROJECT.md:generic-api-key:204
+2681baf0f32619462e0cb4a7f9f70e9ebdfcf4c9:PROJECT.md:generic-api-key:215
+b591b713b938d65e9e4e18140dcbbeea65ae8a6b:FINDINGS-REGISTER.md:generic-api-key:17

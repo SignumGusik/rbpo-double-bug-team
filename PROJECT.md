@@ -201,7 +201,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e '.[dev]'
 export JWT_SECRET='replace-with-at-least-32-random-characters'
-export SEED_PASSWORD='replace-with-at-least-10-characters'
+export SEED_PASSWORD="$(python -c 'import secrets; print(secrets.token_hex(12))')"
 uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
@@ -212,7 +212,7 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -e ".[dev]"
 $env:JWT_SECRET = "replace-with-at-least-32-random-characters"
-$env:SEED_PASSWORD = "replace-with-at-least-10-characters"
+$env:SEED_PASSWORD = python -c "import secrets; print(secrets.token_hex(12))"
 uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
