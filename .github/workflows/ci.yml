@@ -1,10 +1,8 @@
-name: Campus Events CI
+name: EK3 Fix Verification
 
 "on":
   push:
-    branches: [main, ek3-prep]
-  pull_request:
-    branches: [main]
+    branches: [ek3-verify-fix-abda451]
 
 permissions:
   contents: read
@@ -29,6 +27,7 @@ jobs:
       - uses: actions/checkout@v6
         id: checkout
         with:
+          ref: abda45105084d2e3b563fdeb12e15346afeecc67
           fetch-depth: 0
           persist-credentials: false
 
@@ -39,6 +38,7 @@ jobs:
       - name: Install dependencies
         run: |
           mkdir -p evidence-out
+          test "$(git rev-parse HEAD)" = abda45105084d2e3b563fdeb12e15346afeecc67
           git rev-parse HEAD > evidence-out/checked-commit.txt
           python -m pip install ".[dev]"
           python -m pip freeze > evidence-out/ci-python-freeze.txt
@@ -54,6 +54,8 @@ jobs:
           docker build --tag "$IMAGE" .
           {
             printf 'commit=%s\n' "$(git rev-parse HEAD)"
+            printf 'source_branch=%s\n' ek3-fix
+            printf 'workflow_commit=%s\n' "$GITHUB_SHA"
             printf 'image_id=%s\n' "$(docker image inspect --format '{{.Id}}' "$IMAGE")"
             printf 'base_image=%s\n' "$(docker image inspect --format '{{index .RepoDigests 0}}' python:3.12-slim)"
           } | tee evidence-out/candidate.txt
@@ -133,10 +135,13 @@ jobs:
       - name: Audit the installed Python packages
         if: ${{ !cancelled() && steps.save_image.outcome == 'success' }}
         run: |
-          docker run --rm --network none --entrypoint python "$IMAGE" -m pip freeze --all \
-            > evidence-out/requirements-runtime-full.txt
-          docker run --rm --network none --entrypoint python "$IMAGE" -m pip freeze --all \
-            --exclude campus-events > evidence-out/requirements-runtime.txt
+          docker run --rm -i --network none --entrypoint python "$IMAGE" - \
+            > evidence-out/requirements-runtime-full.txt <<'PY'
+          from importlib.metadata import distributions
+
+          print("\n".join(sorted({f"{item.metadata['Name']}=={item.version}" for item in distributions()})))
+          PY
+          grep -iv '^campus-events==' evidence-out/requirements-runtime-full.txt > evidence-out/requirements-runtime.txt
           pipx run --spec "pip-audit==$PIP_AUDIT_VERSION" pip-audit --version > evidence-out/pip-audit-version.txt
           status=0
           pipx run --spec "pip-audit==$PIP_AUDIT_VERSION" pip-audit --no-deps --disable-pip \
@@ -197,7 +202,17 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: campus-events-ci-${{ github.sha }}-${{ github.run_attempt }}
-          path: evidence-out/
+          name: ek3-fix-reports-abda45105084d2e3b563fdeb12e15346afeecc67-${{ github.run_attempt }}
+          path: |
+            evidence-out/
+            !evidence-out/campus-events-candidate.tar.gz
+          retention-days: 90
+
+      - name: Upload tested image
+        if: ${{ !cancelled() && steps.save_image.outcome == 'success' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ek3-fix-image-abda45105084d2e3b563fdeb12e15346afeecc67-${{ github.run_attempt }}
+          path: evidence-out/campus-events-candidate.tar.gz
           retention-days: 90
           compression-level: 0
