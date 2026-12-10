@@ -1,0 +1,41 @@
+env:
+  contexts:
+    - name: campus-events
+      urls:
+        - http://127.0.0.1:8000
+  parameters:
+    failOnError: true
+    failOnWarning: false
+    progressToStdout: true
+
+jobs:
+  - type: passiveScan-config
+    parameters:
+      scanOnlyInScope: true
+  - type: import
+    parameters:
+      type: har
+      fileName: /passive/input/ROLE.har
+      sendRequests: false
+  - type: passiveScan-wait
+    parameters:
+      maxDuration: 2
+    tests:
+      - name: HTTP messages were queued for passive analysis
+        type: stats
+        statistic: stats.pscan.recordsToScan
+        operator: ">="
+        value: 1
+        onFail: error
+  - type: report
+    parameters:
+      template: traditional-json
+      reportDir: /passive/output
+      reportFile: ROLE.json
+      reportTitle: Campus Events passive HTTP review - ROLE
+  - type: report
+    parameters:
+      template: traditional-html
+      reportDir: /passive/output
+      reportFile: ROLE.html
+      reportTitle: Campus Events passive HTTP review - ROLE

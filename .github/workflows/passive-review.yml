@@ -1,0 +1,96 @@
+name: EK3 Recorded Traffic Review
+
+"on":
+  push:
+    branches: [ek3-verify-passive-ac6b17b]
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  passive_review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      CANDIDATE_COMMIT: ac6b17bfbcc8f19fca45632925453fd37e0ff90b
+      CANDIDATE_IMAGE: sha256:fda45c8f0a5b26efe418586650216f4a7b862183de328c40215dda3a185115fe
+      CANDIDATE_ARCHIVE_SHA256: dfc7190532ed94f589ded8d47e49d3748d41f4f0211ea09046944581854ed29e
+      ZAP_IMAGE: ghcr.io/zaproxy/zaproxy:stable
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Verify the saved Docker image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p evidence-out/zap "$RUNNER_TEMP/checked-image"
+          gh run download 48656505796 --name "ek3-cleanup-image-$CANDIDATE_COMMIT-1" \
+            --dir "$RUNNER_TEMP/checked-image" --repo "$GITHUB_REPOSITORY"
+          archive="$RUNNER_TEMP/checked-image/campus-events-candidate.tar.gz"
+          test "$(gzip -dc "$archive" | sha256sum | cut -d ' ' -f1)" = "$CANDIDATE_ARCHIVE_SHA256"
+          docker load --input "$archive"
+          test "$(docker image inspect --format '{{.Id}}' campus-events:candidate)" = "$CANDIDATE_IMAGE"
+          printf 'commit=%s\nimage_id=%s\narchive_sha256=%s\nimage_run=48656505796\n' \
+            "$CANDIDATE_COMMIT" "$CANDIDATE_IMAGE" "$CANDIDATE_ARCHIVE_SHA256" | tee evidence-out/candidate.txt
+
+      - name: Record ordinary API traffic on the saved image
+        run: |
+          mkdir -p "$RUNNER_TEMP/passive-traffic"
+          container=campus-events-passive
+          cleanup() {
+            docker logs "$container" > evidence-out/container.log 2>&1 || true
+            docker rm -f "$container" > /dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          export JWT_SECRET="$(openssl rand -hex 32)"
+          export SEED_PASSWORD="$(openssl rand -hex 12)"
+          docker run --detach --name "$container" --publish 127.0.0.1:8000:8000 \
+            --read-only --tmpfs /data:uid=10001,mode=0700 --cap-drop ALL \
+            --security-opt no-new-privileges -e JWT_SECRET -e SEED_PASSWORD "$CANDIDATE_IMAGE"
+          state=
+          for _ in {1..45}; do
+            state="$(docker inspect --format '{{.State.Status}}/{{.State.Health.Status}}' "$container")"
+            case "$state" in
+              running/healthy) break ;;
+              running/starting) sleep 1 ;;
+              *) break ;;
+            esac
+          done
+          test "$state" = running/healthy
+          python3 scripts/record_passive_traffic.py "$RUNNER_TEMP/passive-traffic" "$PWD/evidence-out"
+
+      - name: Review captured responses with offline ZAP
+        run: |
+          input="$RUNNER_TEMP/passive-traffic"
+          output="$RUNNER_TEMP/passive-zap-output"
+          mkdir -p "$output"
+          docker pull "$ZAP_IMAGE"
+          docker image inspect --format '{{index .RepoDigests 0}}' "$ZAP_IMAGE" > evidence-out/zap/image.txt
+          for role in anonymous organizer participant; do
+            sed "s/ROLE/$role/g" scripts/zap-passive-plan.yml > "$input/$role.yml"
+            cp "$input/$role.yml" "evidence-out/zap/$role-plan.yml"
+            docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+              --user "$(id -u):$(id -g)" -e HOME=/passive/output \
+              --volume "$input:/passive/input:ro" --volume "$output:/passive/output" \
+              "$ZAP_IMAGE" zap.sh -cmd -dir "/passive/output/home-$role" \
+              -config autoupdate.checkForUpdates=false \
+              -autorun "/passive/input/$role.yml" | tee "evidence-out/zap/$role.log"
+            test -s "$output/$role.json"
+            test -s "$output/$role.html"
+            cp "$output/$role.json" "$output/$role.html" evidence-out/zap/
+          done
+
+      - name: Upload passive review evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ek3-passive-ac6b17bfbcc8f19fca45632925453fd37e0ff90b-${{ github.run_attempt }}
+          path: evidence-out/
+          retention-days: 90
