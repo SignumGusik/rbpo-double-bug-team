@@ -1,0 +1,298 @@
+name: Campus Events CI
+
+"on":
+  push:
+    branches: [main, "ek3-*"]   # ek3-prep, ek3-fix и другие рабочие ветки ЕК3
+  workflow_dispatch:            # ручной запуск: Actions -> Campus Events CI -> Run workflow
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify:
+    name: Tests and Docker
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      IMAGE: campus-events:candidate
+      GITLEAKS_IMAGE: ghcr.io/gitleaks/gitleaks:v8.30.1
+      TRIVY_IMAGE: ghcr.io/aquasecurity/trivy:0.77.0
+      SYFT_IMAGE: anchore/syft:v1.57.2
+      ZAP_IMAGE: ghcr.io/zaproxy/zaproxy:stable
+      SEMGREP_VERSION: "1.188.0"
+      PIP_AUDIT_VERSION: "2.10.1"
+    steps:
+      - uses: actions/checkout@v6
+        id: checkout
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          mkdir -p evidence-out
+          git rev-parse HEAD > evidence-out/checked-commit.txt
+          python -m pip install ".[dev]"
+          python -m pip freeze > evidence-out/ci-python-freeze.txt
+
+      - name: Run pytest
+        run: |
+          python -m pytest --junitxml=evidence-out/junit.xml \
+            --cov-report=xml:evidence-out/coverage.xml | tee evidence-out/pytest.txt
+
+      - name: Build Docker image
+        run: |
+          docker pull python:3.12-slim
+          docker build --tag "$IMAGE" .
+          {
+            printf 'commit=%s\n' "$(git rev-parse HEAD)"
+            printf 'image_id=%s\n' "$(docker image inspect --format '{{.Id}}' "$IMAGE")"
+            printf 'base_image=%s\n' "$(docker image inspect --format '{{index .RepoDigests 0}}' python:3.12-slim)"
+          } | tee evidence-out/candidate.txt
+
+      - name: Start container and check /health
+        run: |
+          container=campus-events-ci
+          cleanup() {
+            docker logs "$container" > evidence-out/container.log 2>&1 || true
+            docker rm -f "$container" > /dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          export JWT_SECRET="$(openssl rand -hex 32)"
+          export SEED_PASSWORD="$(openssl rand -hex 12)"
+          docker run --detach --name "$container" --publish 127.0.0.1:8000:8000 \
+            --read-only --tmpfs /data:uid=10001,mode=0700 --cap-drop ALL \
+            --security-opt no-new-privileges -e JWT_SECRET -e SEED_PASSWORD "$IMAGE"
+          health=
+          for _ in {1..45}; do
+            health="$(docker inspect --format '{{.State.Status}}/{{.State.Health.Status}}' "$container")"
+            case "$health" in
+              running/healthy) break ;;
+              running/starting) sleep 1 ;;
+              *) break ;;
+            esac
+          done
+          printf 'Container state: %s\n' "$health" | tee evidence-out/container-state.txt
+          test "$health" = running/healthy
+          curl --max-time 5 \
+            --fail --silent --show-error --dump-header evidence-out/health-headers.txt \
+            --output evidence-out/health.json --write-out '%{http_code}\n' \
+            http://127.0.0.1:8000/health > evidence-out/health-status.txt
+          test "$(cat evidence-out/health-status.txt)" = 200
+          python -c 'import json; from pathlib import Path; assert json.loads(Path("evidence-out/health.json").read_text()) == {"status": "ok"}'
+          docker exec "$container" id | tee evidence-out/runtime-user.txt
+          test "$(docker exec "$container" id -u)" = 10001
+          printf 'HTTP 200 %s\n' "$(cat evidence-out/health.json)"
+
+      - name: Save tested image
+        id: save_image
+        run: |
+          archive="$RUNNER_TEMP/campus-events-candidate.tar"
+          docker save --output "$archive" "$IMAGE"
+          printf 'archive_sha256=%s\n' "$(sha256sum "$archive" | cut -d ' ' -f1)" >> evidence-out/candidate.txt
+          gzip -c "$archive" > evidence-out/campus-events-candidate.tar.gz
+
+      - name: Analyze application code with Semgrep
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: |
+          mkdir -p evidence-out
+          pipx run --spec "semgrep==$SEMGREP_VERSION" semgrep --version > evidence-out/semgrep-version.txt
+          pipx run --spec "semgrep==$SEMGREP_VERSION" semgrep scan \
+            --config p/python --config p/owasp-top-ten --metrics=off --disable-version-check \
+            --strict --json-output=evidence-out/semgrep.json app
+
+      - name: Scan Git history for secrets with Gitleaks
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: |
+          mkdir -p evidence-out
+          raw="$(mktemp -d "$RUNNER_TEMP/gitleaks.XXXXXX")"
+          docker run --rm --network none "$GITLEAKS_IMAGE" version > evidence-out/gitleaks-version.txt
+          docker run --rm --network none --user "$(id -u):$(id -g)" \
+            --volume "$GITHUB_WORKSPACE:/repo:ro" --volume "$raw:/report" \
+            "$GITLEAKS_IMAGE" git --log-opts=--all --redact=100 --exit-code 0 \
+            --report-format json --report-path /report/gitleaks.json /repo
+          python - "$raw/gitleaks.json" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          findings = json.loads(Path(sys.argv[1]).read_text()) or []
+          fields = ("RuleID", "File", "StartLine", "EndLine", "Commit")
+          report = [{key: finding[key] for key in fields if key in finding} for finding in findings]
+          Path("evidence-out/gitleaks.json").write_text(json.dumps(report, indent=2) + "\n")
+          PY
+
+      - name: Audit the installed Python packages
+        if: ${{ !cancelled() && steps.save_image.outcome == 'success' }}
+        run: |
+          # pip удалён из образа (F-06), поэтому состав читается через importlib.metadata.
+          docker run --rm -i --network none --entrypoint python "$IMAGE" - \
+            > evidence-out/requirements-runtime-full.txt <<'PY'
+          from importlib.metadata import distributions
+          print("\n".join(sorted({f"{d.metadata['Name']}=={d.version}" for d in distributions()})))
+          PY
+          grep -iv '^campus-events==' evidence-out/requirements-runtime-full.txt > evidence-out/requirements-runtime.txt
+          if grep -iq '^pip==' evidence-out/requirements-runtime-full.txt; then
+            echo "pip is present in the runtime image (F-06)" >&2
+            exit 1
+          fi
+          pipx run --spec "pip-audit==$PIP_AUDIT_VERSION" pip-audit --version > evidence-out/pip-audit-version.txt
+          status=0
+          pipx run --spec "pip-audit==$PIP_AUDIT_VERSION" pip-audit --no-deps --disable-pip \
+            --requirement evidence-out/requirements-runtime.txt --format json --output evidence-out/pip-audit.json \
+            || status=$?
+          test "$status" -le 1
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          report = json.loads(Path("evidence-out/pip-audit.json").read_text())
+          assert isinstance(report.get("dependencies"), list) and report["dependencies"], "No packages audited"
+          PY
+
+      - name: Generate the Docker image SBOM with Syft
+        if: ${{ !cancelled() && steps.save_image.outcome == 'success' }}
+        run: |
+          docker run --rm --network none "$SYFT_IMAGE" version > evidence-out/syft-version.txt
+          docker run --rm --network none \
+            --volume "$RUNNER_TEMP/campus-events-candidate.tar:/scan/candidate.tar:ro" \
+            "$SYFT_IMAGE" scan docker-archive:/scan/candidate.tar --output cyclonedx-json \
+            > "$RUNNER_TEMP/sbom.cdx.json"
+          python -c 'import json, sys; from pathlib import Path; sbom = json.loads(Path(sys.argv[1]).read_text()); assert sbom["bomFormat"] == "CycloneDX" and sbom["components"]' "$RUNNER_TEMP/sbom.cdx.json"
+          mv "$RUNNER_TEMP/sbom.cdx.json" evidence-out/
+
+      - name: Scan the Docker image with Trivy
+        if: ${{ !cancelled() && steps.save_image.outcome == 'success' }}
+        run: |
+          docker run --rm "$TRIVY_IMAGE" --version > evidence-out/trivy-version.txt
+          raw="$RUNNER_TEMP/trivy-image-raw.json"
+          docker run --rm \
+            --volume "$RUNNER_TEMP/campus-events-candidate.tar:/scan/candidate.tar:ro" \
+            "$TRIVY_IMAGE" image --input /scan/candidate.tar --scanners vuln,secret \
+            --image-config-scanners secret --no-progress --exit-code 0 --format json > "$raw"
+          python - "$raw" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          report = json.loads(Path(sys.argv[1]).read_text())
+          fields = ("RuleID", "Category", "Severity", "Title", "StartLine", "EndLine")
+          for result in report["Results"]:
+              if "Secrets" in result:
+                  result["Secrets"] = [
+                      {key: secret[key] for key in fields if key in secret}
+                      for secret in result["Secrets"]
+                  ]
+          Path("evidence-out/trivy-image.json").write_text(json.dumps(report, indent=2) + "\n")
+          PY
+
+      - name: Functional pass and owner access check on the image
+        if: ${{ !cancelled() && steps.save_image.outcome == 'success' }}
+        run: |
+          container=campus-events-functional
+          cleanup() {
+            docker logs "$container" > evidence-out/logs/functional.log 2>&1 || true
+            docker rm -f "$container" > /dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          mkdir -p evidence-out/logs
+          export JWT_SECRET="$(openssl rand -hex 32)"
+          export SEED_PASSWORD="$(openssl rand -hex 12)"
+          docker run --detach --name "$container" --publish 127.0.0.1:8000:8000 \
+            --read-only --tmpfs /data:uid=10001,mode=0700 --cap-drop ALL \
+            --security-opt no-new-privileges -e JWT_SECRET -e SEED_PASSWORD "$IMAGE"
+          for _ in {1..45}; do
+            curl --silent --fail http://127.0.0.1:8000/health > /dev/null && break
+            sleep 1
+          done
+          status=0
+          python scripts/demo.py > evidence-out/demo.txt 2>&1 || status=1
+          python scripts/check_access.py evidence-out/access-check.json > evidence-out/access-check.txt 2>&1 || status=1
+          # Заголовки успешного входа: тело с токеном не сохраняется.
+          curl --silent --output /dev/null --dump-header evidence-out/login-headers.txt \
+            --header 'Content-Type: application/json' \
+            --data "{\"email\":\"participant3@campus.local\",\"password\":\"$SEED_PASSWORD\"}" \
+            http://127.0.0.1:8000/auth/login
+          grep -qi '^cache-control: no-store' evidence-out/login-headers.txt || status=1
+          # Пакеты ОС, библиотеки которых загружены работающим приложением, — для триажа Trivy (F-07).
+          docker exec "$container" sh -c \
+            'grep -o "/[^ ]*\.so[^ ]*" /proc/1/maps | sort -u' > evidence-out/runtime-libraries.txt
+          docker exec "$container" sh -c \
+            'grep -o "/[^ ]*\.so[^ ]*" /proc/1/maps | sort -u | xargs -r dpkg-query -S 2>/dev/null | cut -d: -f1 | tr -d " " | tr "," "\n" | sort -u' \
+            > evidence-out/runtime-packages.txt
+          tail -n 1 evidence-out/demo.txt evidence-out/access-check.txt
+          exit "$status"
+
+      - name: DAST with OWASP ZAP (anonymous, organizer, participant)
+        if: ${{ !cancelled() && steps.save_image.outcome == 'success' }}
+        run: |
+          network=campus-dast
+          container=app
+          mkdir -p evidence-out/zap evidence-out/logs
+          chmod 777 evidence-out/zap
+          docker pull --quiet "$ZAP_IMAGE" > /dev/null
+          printf 'zap=%s\n' "$(docker image inspect --format '{{index .RepoDigests 0}}' "$ZAP_IMAGE")" \
+            > evidence-out/zap/zap-version.txt
+          docker network create "$network" > /dev/null
+          export JWT_SECRET="$(openssl rand -hex 32)"
+          export SEED_PASSWORD="$(openssl rand -hex 12)"
+          zap_pass() {  # $1 — имя прохода, $2 — учётная запись (пусто для анонимного)
+            docker run --detach --name "$container" --network "$network" --publish 127.0.0.1:8000:8000 \
+              --read-only --tmpfs /data:uid=10001,mode=0700 --cap-drop ALL \
+              --security-opt no-new-privileges -e JWT_SECRET -e SEED_PASSWORD -e ACCESS_TOKEN_MINUTES=120 \
+              "$IMAGE" > /dev/null
+            for _ in {1..45}; do
+              curl --silent --fail http://127.0.0.1:8000/health > /dev/null && break
+              sleep 1
+            done
+            local auth=() token=""
+            if [ -n "$2" ]; then
+              token="$(curl --silent --fail --header 'Content-Type: application/json' \
+                --data "{\"email\":\"$2\",\"password\":\"$SEED_PASSWORD\"}" \
+                http://127.0.0.1:8000/auth/login | python -c 'import json, sys; print(json.load(sys.stdin)["access_token"])')"
+              curl --silent --header "Authorization: Bearer $token" http://127.0.0.1:8000/users/me \
+                > "evidence-out/zap/$1-identity-before.json"
+              auth=(-e ZAP_AUTH_HEADER=Authorization -e "ZAP_AUTH_HEADER_VALUE=Bearer $token")
+            fi
+            docker run --rm --network "$network" --volume "$GITHUB_WORKSPACE/evidence-out/zap:/zap/wrk:rw" \
+              "${auth[@]}" "$ZAP_IMAGE" zap-api-scan.py -t http://app:8000/openapi.json -f openapi \
+              -J "$1.json" -r "$1.html" -I > "evidence-out/zap/$1.log" 2>&1 || true
+            if [ -n "$2" ]; then
+              curl --silent --header "Authorization: Bearer $token" http://127.0.0.1:8000/users/me \
+                > "evidence-out/zap/$1-identity-after.json"
+            fi
+            docker logs "$container" > "evidence-out/logs/zap-$1.log" 2>&1
+            docker rm -f "$container" > /dev/null
+          }
+          zap_pass anonymous ""
+          zap_pass organizer organizer1@campus.local
+          zap_pass participant participant1@campus.local
+          docker network rm "$network" > /dev/null
+          for pass in anonymous organizer participant; do
+            test -s "evidence-out/zap/$pass.json" || { echo "No ZAP report for $pass" >&2; exit 1; }
+          done
+
+      - name: Summarize evidence
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: |
+          mkdir -p evidence-out
+          python scripts/summarize_evidence.py evidence-out > "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: campus-events-ci-${{ github.sha }}-${{ github.run_attempt }}
+          path: evidence-out/
+          retention-days: 90
+          compression-level: 0
