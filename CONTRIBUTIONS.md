@@ -16,11 +16,43 @@
 
 ## ЕК3
 
-Участники добавляют сюда фактически выполненные работы и ссылки на файлы,
-коммиты или отчёты. Нужны личный вклад в подтверждение свойства безопасности
-или его исправление и личный вклад в автоматизированную проверку.
+### M1
 
-| Участник | Что сделал для свойства безопасности | Что сделал для автоматизированной проверки | Ссылки |
+| Результат | Личный вклад | Свидетельство |
+| --- | --- | --- |
+| F-01 и F-02. Заголовки API и проверка идентификаторов | Добавила защитные заголовки, включая `Cache-Control: no-store` для ответа с токеном. Добавила проверку диапазона идентификаторов: значения вне диапазона отклоняются до запроса к базе. Для обеих правок добавила регрессионные тесты и связала их с SR-06 и SR-08. | [Заголовки и тесты][headers-change] · [Идентификаторы и тесты][ids-change] · [Отчёт по 41 тесту][candidate-checks] · [Заголовок ответа на образе][candidate-access] |
+| Автоматические проверки и сборка | Добавила Dockerfile и CI для тестов, сборки и проверки `/health`. Включила Semgrep, Gitleaks, pip-audit, Trivy и генерацию SBOM. Убрала учебный пароль из примеров и указала в Gitleaks четыре проверенных исторических совпадения. На отдельной ветке повторила проверки для `ac6b17b`. | [Dockerfile][docker-initial] · [Тесты и запуск в CI][initial-ci] · [Сканеры и SBOM][scan-ci] · [Очистка примеров][cleanup-change] · [Отчёты кандидата][candidate-checks] |
+| Проверки на сохранённом образе | Настроила повтор X‑01 на сохранённом образе `ac6b17b` с проверкой SHA-256 архива и ID образа. Настроила запись штатных запросов без входа, под организатором и под участником и пассивный анализ ZAP. Внесла покрытие и результат в индекс и решение о выпуске. | [Повтор X‑01][access-ci] · [Отчёт 9/9][candidate-access] · [Пассивная проверка в CI][passive-ci] · [Три отчёта ZAP][candidate-passive] · [Сводка кандидата](EVIDENCE-INDEX.md#результаты-для-кандидата-ac6b17b) |
+
+### M2
+
+| Результат | Личный вклад | Свидетельство |
+| --- | --- | --- |
+| F-06 и F-07. Безопасность состава контейнера | Убрал pip из итогового образа и добавил обновление пакетов Debian при сборке. Связал результаты Trivy со списком библиотек, загруженных приложением. В реестре разобрал оставшиеся High с учётом того, доступен ли уязвимый код через API учебного стенда. | [Правка Dockerfile][runtime-change] · [Разбор High](FINDINGS-REGISTER.md#разбор-high-уязвимостей-образа-кандидата-abda451) · [Отчёт проверки образа `abda451`][previous-checks] · [Повтор на `ac6b17b`][candidate-checks] |
+| Автоматизация X‑01 и проверок образа | Написал `scripts/check_access.py` и обновил сводку результатов. Добавил в CI функциональный проход, запуск X‑01, проверку заголовка `no-store`, выгрузку списка загруженных библиотек и три прохода ZAP по ролям. В отчёте по `abda451` функциональный проход дал 26/26, X‑01 — 9/9. | [Сценарий X‑01 и сводка][access-script] · [Шаги CI][runtime-ci] · [Отчёты кандидата `abda451`][previous-checks] |
+
+### Вклад в разборы повышенного уровня
+
+| Разбор | M1 | M2 | Свидетельство |
 | --- | --- | --- | --- |
-| M1 | Заполняется участником | Заполняется участником | Ожидаются |
-| M2 | Заполняется участником | Заполняется участником | Ожидаются |
+| X‑01. Достаточно ли ответа владельцу для проверки доступа | Сформулировала контрпример: если проверять только роль организатора, владелец всё равно получит список, а чужой организатор тоже сможет его получить. Описала сценарий с двумя организаторами и сверкой состояния мероприятия. Включила повтор проверки на сохранённом образе `ac6b17b`. | Реализовал сценарий и включил его в CI. Сопоставил ответы владельца и другого организатора, проверил сохранность состояния и связал результат с условием допуска G-03. | [Постановка проверки][criteria-change] · [Реализация][access-script] · [Вывод по G-03][decision-change] · [Отчёт 9/9 на `ac6b17b`][candidate-access] |
+| R-03. Короткий токен или отзыв отдельного сеанса | Сравнила короткий JWT с проверкой активности аккаунта и серверный отзыв отдельного сеанса. Для второго варианта описала проверяемое ожидание: после отзыва одного сеанса второй остаётся рабочим. Сформулировала, при каком требовании к отзыву нужно пересмотреть выпуск. | Сопоставил выбранный вариант с результатом теста кандидата. Тест дал `401` после деактивации и при несовпадении роли токена с ролью в базе. Уточнил основание выбора для учебного стенда по условиям G-03, G-04 и G-07 и указал границу проверки на запущенном образе. | [Исходное сравнение][criteria-change] · [Уточнение по результатам кандидата][decision-change] · [Тест смены состояния и роли][auth-test] · [Итог по R-03](RELEASE-DECISION.md#сравнение-вариантов-для-r-03) |
+
+[headers-change]: https://github.com/SignumGusik/rbpo-double-bug-team/commit/17b539c
+[ids-change]: https://github.com/SignumGusik/rbpo-double-bug-team/commit/1b333e7
+[docker-initial]: https://github.com/SignumGusik/rbpo-double-bug-team/commit/54e55fb
+[initial-ci]: https://github.com/SignumGusik/rbpo-double-bug-team/commit/17f6942
+[scan-ci]: https://github.com/SignumGusik/rbpo-double-bug-team/commit/ab43615
+[cleanup-change]: https://github.com/SignumGusik/rbpo-double-bug-team/commit/ac6b17b
+[criteria-change]: https://github.com/SignumGusik/rbpo-double-bug-team/commit/4bbd064
+[runtime-change]: https://github.com/SignumGusik/rbpo-double-bug-team/commit/b591b71
+[runtime-ci]: https://github.com/SignumGusik/rbpo-double-bug-team/commit/ad98579
+[access-script]: https://github.com/SignumGusik/rbpo-double-bug-team/commit/abda451
+[decision-change]: https://github.com/SignumGusik/rbpo-double-bug-team/commit/6ec1a1d
+[access-ci]: https://github.com/SignumGusik/rbpo-double-bug-team/commit/3d51f5d
+[passive-ci]: https://github.com/SignumGusik/rbpo-double-bug-team/commit/0b177d3
+[auth-test]: https://github.com/SignumGusik/rbpo-double-bug-team/blob/ac6b17bfbcc8f19fca45632925453fd37e0ff90b/tests/test_edge_cases.py#L89
+[previous-checks]: https://github.com/SignumGusik/rbpo-double-bug-team/actions/runs/48543228295/artifacts/16404831553
+[candidate-checks]: https://github.com/SignumGusik/rbpo-double-bug-team/actions/runs/48656505796/artifacts/16460832597
+[candidate-access]: https://github.com/SignumGusik/rbpo-double-bug-team/actions/runs/48659975274/artifacts/16461533672
+[candidate-passive]: https://github.com/SignumGusik/rbpo-double-bug-team/actions/runs/48663456002/artifacts/16464398124
