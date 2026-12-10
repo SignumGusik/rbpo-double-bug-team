@@ -52,7 +52,7 @@ lines.append("# Сводка свидетельств кандидата (сге
 section("Кандидат")
 cand = OUT / "candidate.txt"
 lines.extend([f"- `{x}`" for x in cand.read_text().splitlines()] if cand.exists() else ["нет candidate.txt"])
-for name in ("runtime-user.txt", "demo.txt", "authz-matrix.txt"):
+for name in ("runtime-user.txt", "demo.txt", "access-check.txt"):
     path = OUT / name
     if path.exists():
         tail = [x for x in path.read_text(errors="replace").splitlines() if x.strip()][-1:]
@@ -96,9 +96,11 @@ if audit is None:
     missing("pip-audit.json")
 else:
     deps = audit.get("dependencies", [])
-    vulns = [(d["name"], d.get("version"), v["id"], ",".join(v.get("aliases", [])), ",".join(v.get("fix_versions", [])))
-             for d in deps for v in d.get("vulns", [])]
-    lines.append(f"Проверено пакетов: {len(deps)}; уязвимостей: **{len(vulns)}**")
+    records = [(d["name"], d.get("version"), v["id"], ",".join(sorted(v.get("aliases", []))),
+                ",".join(v.get("fix_versions", []))) for d in deps for v in d.get("vulns", [])]
+    vulns = list({r[:3]: r for r in records}.values())  # один пакет и ID может прийти дважды
+    lines.append(f"Проверено пакетов: {len(deps)}; записей об уязвимостях: {len(records)}; "
+                 f"уникальных пар пакет/ID: **{len(vulns)}**")
     table(["Пакет", "Версия", "ID", "Алиасы", "Исправлено в"], vulns)
 
 section("Сканирование образа (Trivy)")
@@ -117,10 +119,26 @@ else:
     table(["Серьёзность", "Всего", "С доступным исправлением"],
           [(s, by_sev[s], fixable[s]) for s in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN")])
     lines.append("")
-    lines.append(f"Секретов в слоях: **{len(secrets)}**. CRITICAL/HIGH поимённо (для триажа):")
-    table(["ID", "Пакет", "Установлено", "Исправлено в", "Серьёзность", "Класс"],
-          [(v["VulnerabilityID"], v["PkgName"], v["InstalledVersion"], v.get("FixedVersion", "—"), v["Severity"], c)
-           for _, c, v in vulns if v["Severity"] in ("CRITICAL", "HIGH")])
+    lines.append(f"Секретов в слоях: **{len(secrets)}**.")
+    runtime_file = OUT / "runtime-packages.txt"
+    runtime = set(runtime_file.read_text().split()) if runtime_file.exists() else None
+    loaded = (lambda pkg: "нет данных") if runtime is None else (lambda pkg: "да" if pkg in runtime else "нет")
+    high = [(c, v) for _, c, v in vulns if v["Severity"] in ("CRITICAL", "HIGH")]
+    groups = defaultdict(list)
+    for c, v in high:
+        groups[(v["PkgName"], v["InstalledVersion"], c)].append(v)
+    lines.append("")
+    lines.append("CRITICAL/HIGH по пакетам. «Загружен процессом» — пакет владеет библиотекой из /proc/1/maps "
+                 "работающего приложения (`runtime-packages.txt`):")
+    table(["Пакет", "Версия", "Класс", "Записей", "С исправлением", "Статусы", "Загружен процессом"],
+          [(pkg, ver, c, len(vs), sum(1 for v in vs if v.get("FixedVersion")),
+            ",".join(sorted({v.get("Status", "?") for v in vs})), loaded(pkg) if c == "os-pkgs" else "—")
+           for (pkg, ver, c), vs in sorted(groups.items(), key=lambda item: -len(item[1]))])
+    lines.append("")
+    lines.append("CRITICAL/HIGH поимённо:")
+    table(["ID", "Пакет", "Установлено", "Исправлено в", "Статус", "Серьёзность", "Класс"],
+          [(v["VulnerabilityID"], v["PkgName"], v["InstalledVersion"], v.get("FixedVersion") or "—",
+            v.get("Status", "?"), v["Severity"], c) for c, v in high])
 
 section("SBOM (CycloneDX, Syft)")
 sbom = load("sbom.cdx.json")
@@ -168,17 +186,14 @@ if passes:
 else:
     missing("logs/*.log")
 
-section("Целенаправленные проверки")
-for name in ("authz-matrix.json", "login-probe.json"):
-    data = load(name)
-    if data is None:
-        missing(name)
-    elif name == "authz-matrix.json":
-        lines.append(f"- authz-matrix: {len(data['checks']) - data['failed']}/{len(data['checks'])} PASS")
-        table(["ID", "Кто", "Запрос", "Ожидалось", "Факт", "Итог"],
-              [(c["id"], c["actor"], c["request"], c["expected"], c["actual"], c["result"]) for c in data["checks"]])
-    else:
-        lines.append(f"- login-probe: `{json.dumps(data, ensure_ascii=False)}`")
+section("Целенаправленная проверка доступа X-01 на образе")
+data = load("access-check.json")
+if data is None:
+    missing("access-check.json")
+else:
+    lines.append(f"X-01: {len(data['checks']) - data['failed']}/{len(data['checks'])} PASS")
+    table(["ID", "Кто", "Запрос", "Ожидалось", "Факт", "Итог"],
+          [(c["id"], c["actor"], c["request"], c["expected"], c["actual"], c["result"]) for c in data["checks"]])
 
 (OUT / "SUMMARY.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 print("\n".join(lines))
