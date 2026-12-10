@@ -54,5 +54,5 @@
 [auth-test]: https://github.com/SignumGusik/rbpo-double-bug-team/blob/ac6b17bfbcc8f19fca45632925453fd37e0ff90b/tests/test_edge_cases.py#L89
 [previous-checks]: https://github.com/SignumGusik/rbpo-double-bug-team/actions/runs/48543228295/artifacts/16404831553
 [candidate-checks]: https://github.com/SignumGusik/rbpo-double-bug-team/actions/runs/48656505796/artifacts/16460832597
-[candidate-access]: https://github.com/SignumGusik/rbpo-double-bug-team/actions/runs/48659975274/artifacts/16461533672
+[candidate-access]: https://github.com/SignumGusik/rbpo-double-bug-team/actions/runs/48659975274/artifacts/16466736444
 [candidate-passive]: https://github.com/SignumGusik/rbpo-double-bug-team/actions/runs/48663456002/artifacts/16464398124
