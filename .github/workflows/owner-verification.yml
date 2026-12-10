@@ -1,0 +1,139 @@
+name: EK3 Owner Access Verification
+
+"on":
+  push:
+    branches: [ek3-verify-owner-ac6b17b]
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify_owner:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      CANDIDATE_COMMIT: ac6b17bfbcc8f19fca45632925453fd37e0ff90b
+      CANDIDATE_IMAGE: sha256:fda45c8f0a5b26efe418586650216f4a7b862183de328c40215dda3a185115fe
+      CANDIDATE_dfc7190532ed94f589ded8d47e49d3748d41f4f0211ea09046944581854ed29e256: dfc7190532ed94f589ded8d47e49d3748d41f4f0211ea09046944581854ed29e
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ac6b17bfbcc8f19fca45632925453fd37e0ff90b
+          persist-credentials: false
+
+      - name: Load the exact tested image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_COMMIT"
+          mkdir -p evidence-out "$RUNNER_TEMP/checked-image"
+          gh run download 48656505796 --name "ek3-cleanup-image-$CANDIDATE_COMMIT-1" \
+            --dir "$RUNNER_TEMP/checked-image" --repo "$GITHUB_REPOSITORY"
+          archive="$RUNNER_TEMP/checked-image/campus-events-candidate.tar.gz"
+          test "$(gzip -dc "$archive" | sha256sum | cut -d ' ' -f1)" = "$CANDIDATE_dfc7190532ed94f589ded8d47e49d3748d41f4f0211ea09046944581854ed29e256"
+          docker load --input "$archive"
+          test "$(docker image inspect --format '{{.Id}}' campus-events:candidate)" = "$CANDIDATE_IMAGE"
+          printf 'commit=%s\nimage_id=%s\narchive_sha256=%s\nimage_run=48656505796\n' \
+            "$CANDIDATE_COMMIT" "$CANDIDATE_IMAGE" "$CANDIDATE_dfc7190532ed94f589ded8d47e49d3748d41f4f0211ea09046944581854ed29e256" | tee evidence-out/candidate.txt
+
+      - name: Verify the application and X-01 on the loaded image
+        run: |
+          container=campus-events-owner
+          cleanup() {
+            docker logs "$container" > evidence-out/container.log 2>&1 || true
+            docker rm -f "$container" > /dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          export JWT_SECRET="$(openssl rand -hex 32)"
+          export SEED_PASSWORD="$(openssl rand -hex 12)"
+          export BASE_URL=http://127.0.0.1:8000
+          docker run --detach --name "$container" --publish 127.0.0.1:8000:8000 \
+            --read-only --tmpfs /data:uid=10001,mode=0700 --cap-drop ALL \
+            --security-opt no-new-privileges -e JWT_SECRET -e SEED_PASSWORD "$CANDIDATE_IMAGE"
+          health=
+          for _ in {1..45}; do
+            health="$(docker inspect --format '{{.State.Status}}/{{.State.Health.Status}}' "$container")"
+            case "$health" in
+              running/healthy) break ;;
+              running/starting) sleep 1 ;;
+              *) break ;;
+            esac
+          done
+          test "$health" = running/healthy
+          curl --silent --show-error --fail --max-time 5 "$BASE_URL/health" > evidence-out/health.json
+          docker exec "$container" id | tee evidence-out/runtime-user.txt
+          test "$(docker exec "$container" id -u)" = 10001
+          status=0
+          python3 scripts/demo.py > evidence-out/demo.txt 2>&1 || status=1
+          python3 scripts/check_access.py evidence-out/access-check.json > evidence-out/access-check.txt 2>&1 || status=1
+          curl --silent --show-error --fail --max-time 5 --output /dev/null --dump-header evidence-out/login-headers.txt \
+            --header 'Content-Type: application/json' \
+            --data "{\"email\":\"participant3@campus.local\",\"password\":\"$SEED_PASSWORD\"}" "$BASE_URL/auth/login"
+          grep -qi '^cache-control: no-store' evidence-out/login-headers.txt || status=1
+          docker exec "$container" sh -c 'grep -o "/[^ ]*\.so[^ ]*" /proc/1/maps | sort -u' > evidence-out/runtime-libraries.txt
+          docker exec "$container" sh -c 'grep -o "/[^ ]*\.so[^ ]*" /proc/1/maps | sort -u | xargs -r dpkg-query -S 2>/dev/null | cut -d: -f1 | tr -d " " | tr "," "\n" | sort -u' \
+            > evidence-out/runtime-packages.txt
+          tail -n 1 evidence-out/demo.txt evidence-out/access-check.txt
+          exit "$status"
+
+      - name: Compare provenance with the earlier DAST evidence
+        if: ${{ !cancelled() && hashFiles('evidence-out/candidate.txt') != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prior="$RUNNER_TEMP/prior-evidence"
+          mkdir -p "$prior"
+          gh run download 48543228295 --name 'campus-events-ci-abda45105084d2e3b563fdeb12e15346afeecc67-1' \
+            --dir "$prior" --repo "$GITHUB_REPOSITORY"
+          python3 - "$prior" "$RUNNER_TEMP/checked-image/campus-events-candidate.tar.gz" <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+          import sys
+          import tarfile
+
+          prior = Path(sys.argv[1])
+          current = Path(sys.argv[2])
+          old = dict(line.split("=", 1) for line in (prior / "candidate.txt").read_text().splitlines())
+          assert old["commit"] == "abda45105084d2e3b563fdeb12e15346afeecc67"
+
+          def image_config(path):
+              with tarfile.open(path, "r:gz") as archive:
+                  manifest = json.load(archive.extractfile("manifest.json"))
+                  assert len(manifest) == 1
+                  raw_config = archive.extractfile(manifest[0]["Config"]).read()
+                  return "sha256:" + hashlib.sha256(raw_config).hexdigest(), json.loads(raw_config)
+
+          previous_id, previous = image_config(prior / "campus-events-candidate.tar.gz")
+          current_id, candidate = image_config(current)
+          assert previous_id == old["image_id"]
+          passes = {}
+          for role in ("anonymous", "organizer", "participant"):
+              document = json.loads((prior / "zap" / f"{role}.json").read_text())
+              passes[role] = len(document.get("site") or [])
+              assert passes[role] > 0
+          result = {
+              "DAST_source_commit": old["commit"],
+              "DAST_source_run": 48543228295,
+              "DAST_image_id": previous_id,
+              "current_image_id": current_id,
+              "same_filesystem_layers": previous["rootfs"]["diff_ids"] == candidate["rootfs"]["diff_ids"],
+              "same_runtime_configuration": previous["config"] == candidate["config"],
+              "existing_reports_by_role": passes,
+          }
+          Path("evidence-out/dast-source.json").write_text(json.dumps(result, indent=2) + "\n")
+          print(json.dumps(result))
+          PY
+
+      - name: Upload verification results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ek3-owner-ac6b17bfbcc8f19fca45632925453fd37e0ff90b-${{ github.run_attempt }}
+          path: evidence-out/
+          retention-days: 90
