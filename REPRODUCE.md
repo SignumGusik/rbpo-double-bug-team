@@ -46,15 +46,17 @@ python -m pytest
 
 ### 4.2. Сборка и запуск образа
 
-Для репетиции скачайте [сохранённый образ][image-archive] и распакуйте ZIP-артефакт
-в каталог репозитория. Оставьте `campus-events-candidate.tar.gz` в сжатом виде.
-Чтобы повторить саму сборку, на исходном коммите из раздела 1 выполните
-`docker build -t campus-events:local-build .`. Для репетиции используйте
-сохранённый образ с проверенным ID.
+Для запуска зафиксированного кандидата используется файл
+`campus-events-candidate.tar.gz` из [артефакта сборки][image-archive].
+ZIP-артефакт распаковывается в корень репозитория. Команда `docker load`
+загружает сжатый файл `tar.gz` напрямую. ID загруженного образа сверяется со
+значением из раздела 1.
 
-Выполните команды ниже из каталога репозитория. Проверка ID должна завершиться
-успешно. Docker запускается в фоне, поэтому для демо и X‑01 можно использовать
-это же окно терминала. В нём один раз генерируется учебный пароль на весь запуск.
+Сборка из исходников выполняется на коммите из раздела 1 командой
+`docker build -t campus-events:local-build .`.
+
+Команды разделов 4.2 и 4.3 выполняются из корня репозитория в одной сессии
+оболочки.
 
 ```bash
 docker load -i campus-events-candidate.tar.gz
@@ -62,52 +64,61 @@ CANDIDATE_IMAGE='sha256:fda45c8f0a5b26efe418586650216f4a7b862183de328c40215dda3a
 test "$(docker image inspect --format '{{.Id}}' campus-events:candidate)" = "$CANDIDATE_IMAGE"
 ```
 
+После сверки ID контейнер запускается в фоновом режиме и публикует порт только
+на `127.0.0.1:8000`. Ключ подписи JWT и пароль учебных аккаунтов генерируются
+один раз на запуск и передаются контейнеру через переменные окружения.
+
 ```bash
 export JWT_SECRET="$(openssl rand -hex 32)"
 export SEED_PASSWORD="$(openssl rand -hex 12)"
 export BASE_URL=http://127.0.0.1:8000
 
-docker run --detach --rm --name campus-events-rehearsal \
+docker run --detach --rm --name campus-events-local \
   --publish 127.0.0.1:8000:8000 \
   --read-only --tmpfs /data:uid=10001,mode=0700 --cap-drop ALL \
   --security-opt no-new-privileges -e JWT_SECRET -e SEED_PASSWORD \
   "$CANDIDATE_IMAGE"
 ```
 
-Следующая команда ждёт готовности приложения и сохраняет ответ `/health`.
-Ожидается статус `200` и тело `{"status":"ok"}`. Сохраните также ID образа.
+Готовность приложения подтверждается ответом HTTP `200` с телом
+`{"status":"ok"}` на `GET /health`. ID образа, заголовки и тело ответа
+сохраняются в `evidence-out/local-check/`.
 
 ```bash
-mkdir -p evidence-out/rehearsal
-docker image inspect --format '{{.Id}}' "$CANDIDATE_IMAGE" > evidence-out/rehearsal/image-id.txt
+mkdir -p evidence-out/local-check
+docker image inspect --format '{{.Id}}' "$CANDIDATE_IMAGE" > evidence-out/local-check/image-id.txt
 curl --silent --show-error --fail --retry 15 --retry-connrefused --retry-delay 1 --max-time 5 \
-  --dump-header evidence-out/rehearsal/health-headers.txt \
-  --output evidence-out/rehearsal/health.json "$BASE_URL/health"
-head -n 1 evidence-out/rehearsal/health-headers.txt
-cat evidence-out/rehearsal/health.json
+  --dump-header evidence-out/local-check/health-headers.txt \
+  --output evidence-out/local-check/health.json "$BASE_URL/health"
+head -n 1 evidence-out/local-check/health-headers.txt
+cat evidence-out/local-check/health.json
 ```
 
 ### 4.3. Функциональный проход и X-01
 
-В том же терминале запустите демо и проверку доступа. Оба сценария используют
-`SEED_PASSWORD`, переданный контейнеру в предыдущем шаге.
+Сценарий `scripts/demo.py` проверяет основные операции API.
+Сценарий `scripts/check_access.py` проверяет доступ к мероприятиям и спискам
+участников. Адрес API задаётся переменной `BASE_URL`. Для входа используется
+пароль `SEED_PASSWORD`, переданный контейнеру при запуске.
 
 ```bash
-python3 scripts/demo.py > evidence-out/rehearsal/demo.txt
-python3 scripts/check_access.py evidence-out/rehearsal/access-check.json \
-  > evidence-out/rehearsal/access-check.txt
-tail -n 1 evidence-out/rehearsal/demo.txt evidence-out/rehearsal/access-check.txt
+python3 scripts/demo.py > evidence-out/local-check/demo.txt
+python3 scripts/check_access.py evidence-out/local-check/access-check.json \
+  > evidence-out/local-check/access-check.txt
+tail -n 1 evidence-out/local-check/demo.txt evidence-out/local-check/access-check.txt
 ```
 
-Ожидаются `26/26 checks passed` и `9/9 access checks passed`.
-Для G-08 участник, который повторил проверку на втором компьютере, записывает
-дату, платформу, ID образа, статус `/health` и итог X‑01 в [решение о выпуске](RELEASE-DECISION.md#условия-допуска).
-Подтверждающие файлы находятся в `evidence-out/rehearsal/`. Пароль и ключ в отчёт не записывают.
+Функциональный проход считается успешным при результате `26/26 checks passed`,
+проверка X‑01 — при `9/9 access checks passed`. Вывод сценариев и отчёт
+`access-check.json` сохраняются в `evidence-out/local-check/`.
 
-После проверки остановите контейнер и удалите временные значения из окружения.
+При повторном запуске на втором компьютере в G-08 фиксируются дата, платформа,
+ID образа, статус `/health` и итог X‑01. [Решение о выпуске](RELEASE-DECISION.md#условия-допуска).
+
+Завершение проверки включает остановку контейнера и очистку переменных сессии.
 
 ```bash
-docker stop campus-events-rehearsal
+docker stop campus-events-local
 unset JWT_SECRET SEED_PASSWORD BASE_URL CANDIDATE_IMAGE
 ```
 
