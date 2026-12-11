@@ -22,6 +22,7 @@ def user_id(client, headers) -> int:
     return client.get("/users/me", headers=headers).json()["id"]
 
 
+# Проверяет доступность проверки состояния и отказ закрытых маршрутов при отсутствии или ошибке токена.
 def test_health_and_authentication_required(client):
     assert client.get("/health").json() == {"status": "ok"}
     assert client.post("/events", json={}).status_code == 401
@@ -29,6 +30,7 @@ def test_health_and_authentication_required(client):
     assert client.get("/users/me", headers={"Authorization": "Bearer garbage"}).status_code == 401
 
 
+# Проверяет, что сервер отклоняет токены с неверной подписью и истёкшим сроком действия.
 def test_forged_and_expired_tokens_are_rejected(client):
     p1 = login(client, P1)
     uid = user_id(client, p1)
@@ -44,6 +46,7 @@ def test_forged_and_expired_tokens_are_rejected(client):
     assert client.get("/users/me", headers={"Authorization": f"Bearer {expired}"}).status_code == 401
 
 
+# Проверяет, что сервер определяет пользователя и его права по токену и защищает регистрацию от подмены участника.
 def test_identity_comes_from_token_not_from_body(client):
     org1, p1, p2 = login(client, ORG1), login(client, P1), login(client, P2)
     event_id = create_event(client, org1)
@@ -67,6 +70,7 @@ def test_identity_comes_from_token_not_from_body(client):
     assert denied.status_code == 403
 
 
+# Проверяет хранение паролей в виде хешей Argon2 и наличие в токене только ожидаемых полей.
 def test_passwords_are_hashed_and_token_has_no_secrets(client):
     with SessionLocal() as db:
         hashes = db.scalars(select(User.password_hash)).all()
@@ -78,6 +82,7 @@ def test_passwords_are_hashed_and_token_has_no_secrets(client):
     assert set(claims) == {"sub", "role", "iat", "exp", "iss"}
 
 
+# Проверяет, что другой организатор получает отказ при изменении или отмене мероприятия владельца, а его название и статус сохраняются.
 def test_organizer_cannot_manage_foreign_event(client):
     org1, org2 = login(client, ORG1), login(client, ORG2)
     event_id = create_event(client, org1)
@@ -88,6 +93,7 @@ def test_organizer_cannot_manage_foreign_event(client):
     assert client.get(f"/events/{event_id}").json()["status"] == "published"
 
 
+# Проверяет, что участник не может отменить чужую запись и она остаётся активной.
 def test_participant_cannot_cancel_foreign_registration(client):
     org1, p1, p2 = login(client, ORG1), login(client, P1), login(client, P2)
     event_id = create_event(client, org1)
@@ -97,6 +103,7 @@ def test_participant_cannot_cancel_foreign_registration(client):
     assert client.get("/my/registrations", headers=p1).json()[0]["status"] == "active"
 
 
+# Проверяет, что черновик видит только владелец, а остальные получают тот же ответ, что и для отсутствующего мероприятия.
 def test_draft_is_visible_only_to_owner(client):
     org1, org2, p1 = login(client, ORG1), login(client, ORG2), login(client, P1)
     draft_id = create_event(client, org1, publish=False)
@@ -109,6 +116,7 @@ def test_draft_is_visible_only_to_owner(client):
     assert client.post(f"/events/{draft_id}/registrations", headers=p1).status_code == 404
 
 
+# Проверяет, что список участников доступен владельцу, а публичная карточка и личные записи не раскрывают чужие данные.
 def test_participant_list_is_owner_only(client):
     org1, org2, p1, p2 = (login(client, e) for e in (ORG1, ORG2, P1, P2))
     event_id = create_event(client, org1)
@@ -129,6 +137,7 @@ def test_participant_list_is_owner_only(client):
     assert P1 not in client.get("/my/registrations", headers=p2).text
 
 
+# Проверяет отказ при заполненных местах и возможность записаться после отмены существующей регистрации.
 def test_capacity_is_enforced_and_seat_is_released(client):
     org1, p1, p2, p3 = (login(client, e) for e in (ORG1, P1, P2, P3))
     event_id = create_event(client, org1, capacity=2)
@@ -144,6 +153,7 @@ def test_capacity_is_enforced_and_seat_is_released(client):
     assert client.post(f"/events/{event_id}/registrations", headers=p3).status_code == 201
 
 
+# Проверяет, что при одновременных запросах число активных регистраций и счётчик занятых мест соблюдают вместимость.
 def test_concurrent_registrations_do_not_overbook(client):
     org1 = login(client, ORG1)
     capacity, contenders = 3, 12
@@ -185,6 +195,7 @@ def test_concurrent_registrations_do_not_overbook(client):
         assert services.count_active_registrations(db, event_id) == capacity
 
 
+# Проверяет, что два одновременных запроса одного участника создают одну регистрацию и занимают одно место.
 def test_concurrent_duplicate_registration_rolls_back_reserved_seat(client):
     organizer, participant = login(client, ORG1), login(client, P1)
     event_id = create_event(client, organizer, capacity=2)
@@ -218,6 +229,7 @@ def test_concurrent_duplicate_registration_rolls_back_reserved_seat(client):
         assert services.count_active_registrations(db, event_id) == 1
 
 
+# Проверяет, что вместимость можно уменьшить до числа занятых мест, а установить меньшее значение или изменить счётчик вручную нельзя.
 def test_capacity_cannot_drop_below_reserved(client):
     org1, p1, p2 = login(client, ORG1), login(client, P1), login(client, P2)
     event_id = create_event(client, org1, capacity=3)
@@ -229,6 +241,7 @@ def test_capacity_cannot_drop_below_reserved(client):
     assert client.patch(f"/events/{event_id}", json={"reserved": 0}, headers=org1).status_code == 422
 
 
+# Проверяет допустимые переходы мероприятия, отказ при повторной записи и отмену регистраций вместе с мероприятием.
 def test_state_rules(client):
     org1, p1, p2 = login(client, ORG1), login(client, P1), login(client, P2)
     event_id = create_event(client, org1, capacity=5)
@@ -250,6 +263,7 @@ def test_state_rules(client):
     assert client.post(f"/events/{event_id}/publish", headers=org1).status_code == 409
 
 
+# Проверяет, что после начала мероприятия сервер отклоняет новую запись и отмену существующей записи участником.
 def test_started_event_closes_registration_and_cancellation(client):
     org1, p1, p2 = login(client, ORG1), login(client, P1), login(client, P2)
     event_id = create_event(client, org1, capacity=5)
@@ -264,6 +278,7 @@ def test_started_event_closes_registration_and_cancellation(client):
     assert client.post(f"/registrations/{registration_id}/cancel", headers=p1).status_code == 409
 
 
+# Проверяет границы полей мероприятия и выдачи списка, а также сохранение специального текста в названии как обычных данных.
 def test_input_validation(client):
     org1 = login(client, ORG1)
     base = {"title": "Valid title", "location": "Hall", "starts_at": future(), "capacity": 10}
@@ -287,6 +302,7 @@ def test_input_validation(client):
     assert len(client.get("/my/events", headers=org1).json()) == 2
 
 
+# Проверяет последовательность записей журнала и их авторов, а также запрет удаления журнала и чтения участником.
 def test_audit_records_actor_and_is_read_only(client):
     org1, p1 = login(client, ORG1), login(client, P1)
     event_id = create_event(client, org1)
@@ -312,6 +328,7 @@ def test_audit_records_actor_and_is_read_only(client):
         assert db.get(Registration, registration_id).status == RegistrationStatus.CANCELLED
 
 
+# Проверяет, что при отмене мероприятия в журнале указан ID затронутой записи, а в самой записи сохранены организатор и причина отмены.
 def test_event_cancellation_audit_identifies_affected_registration(client):
     organizer, participant = login(client, ORG1), login(client, P1)
     event_id = create_event(client, organizer)

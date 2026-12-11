@@ -17,6 +17,7 @@ ORG1 = "organizer1@campus.local"
 P1 = "participant1@campus.local"
 
 
+# Проверяет, что приложение отклоняет запуск без ключа JWT или учебного пароля и при слишком коротких значениях.
 @pytest.mark.parametrize(
     ("variable", "value", "message"),
     [
@@ -38,6 +39,7 @@ def test_settings_reject_missing_or_weak_secrets(monkeypatch, variable, value, m
         get_settings()
 
 
+# Проверяет значения адреса базы и срока жизни токена по умолчанию и возможность переопределить их через окружение.
 def test_settings_defaults_and_overrides(monkeypatch):
     monkeypatch.setenv("JWT_SECRET", "j" * 32)
     monkeypatch.setenv("SEED_PASSWORD", "p" * 10)
@@ -55,6 +57,7 @@ def test_settings_defaults_and_overrides(monkeypatch):
     assert overridden.access_token_minutes == 15
 
 
+# Проверяет преобразование времени в UTC при работе с базой и отклонение даты без часового пояса.
 def test_utc_datetime_conversion_and_validation():
     column_type = UTCDateTime()
     source = datetime(2030, 1, 2, 12, tzinfo=timezone(timedelta(hours=3)))
@@ -69,6 +72,7 @@ def test_utc_datetime_conversion_and_validation():
         column_type.process_bind_param(datetime(2030, 1, 2, 9), None)
 
 
+# Проверяет, что повторное создание учебных аккаунтов не дублирует их, а неизвестный email и неверный пароль дают одинаковый ответ.
 def test_seed_is_idempotent_and_login_failures_are_indistinguishable(client):
     with SessionLocal() as db:
         before = db.scalar(select(func.count()).select_from(User))
@@ -86,6 +90,7 @@ def test_seed_is_idempotent_and_login_failures_are_indistinguishable(client):
     assert unknown.json() == wrong_password.json()
 
 
+# Проверяет отказ для токена деактивированного аккаунта, токена с расходящейся ролью и токена отсутствующего пользователя.
 def test_changed_authentication_context_is_rejected(client):
     headers = login(client, P1)
     participant_id = client.get("/users/me", headers=headers).json()["id"]
@@ -111,6 +116,7 @@ def test_changed_authentication_context_is_rejected(client):
     assert response.status_code == 401
 
 
+# Проверяет, что публичный список показывает только опубликованные мероприятия и учитывает параметры limit и offset.
 def test_public_event_listing_filters_and_paginates(client):
     organizer = login(client, ORG1)
     create_event(client, organizer, publish=False)
@@ -122,6 +128,7 @@ def test_public_event_listing_filters_and_paginates(client):
     assert client.get("/events?limit=1&offset=1").json() == []
 
 
+# Проверяет допустимое редактирование черновика и отказ при запрещённых переходах или изменении отменённого мероприятия.
 def test_event_update_and_invalid_state_paths(client):
     organizer = login(client, ORG1)
     event_id = create_event(client, organizer, publish=False)
@@ -167,6 +174,7 @@ def test_event_update_and_invalid_state_paths(client):
     assert client.post(f"/events/{draft_id}/cancel", headers=organizer).status_code == 409
 
 
+# Проверяет, что повторная отмена той же регистрации возвращает конфликт.
 def test_cancelled_registration_cannot_be_cancelled_twice(client):
     organizer = login(client, ORG1)
     participant = login(client, P1)
@@ -183,6 +191,7 @@ def test_cancelled_registration_cannot_be_cancelled_twice(client):
     assert second.json()["detail"] == "Registration is not active"
 
 
+# Проверяет возврат конфликта, когда условное обновление при отмене регистрации не изменило ни одной строки.
 def test_concurrent_cancellation_conflict_is_reported(client, monkeypatch):
     organizer = login(client, ORG1)
     participant = login(client, P1)
